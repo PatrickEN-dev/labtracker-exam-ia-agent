@@ -1,14 +1,29 @@
 """Tema and subtema matching strategies.
 
-Extracted from consolidate.py to keep each module under ~350 lines.
-Contains all matching logic: exact, FTS, and semantic search.
+The cascade is **equivalência → exact → FTS → semantic**, in that order:
+
+  1. **Equivalência** is the user's own pointer to the canonical name in the
+     DB. When it exists we trust it as a near-exact signal — trying it as a
+     direct DB lookup first short-circuits the whole pipeline for the
+     happy path.
+  2. **Exact match** on tema / tema+subtema.
+  3. **Full-text search** ranked by the engine's own score (ts_rank, or a
+     token-IDF approximation when the catalog is in-memory).
+  4. **Semantic search** using vector similarity, with three meaningful
+     query variants (tema, tema+subtema, subtema) — never word-prefix
+     slicing, which produced near-noise queries before.
+
+`db` here may be either the real DBClient or — during a reconcile — a
+DBClient with an in-memory ThemeStatsCatalog swapped in. Both expose the
+same `get_theme_stat`, `find_best_theme_stat`, `semantic_search_theme_stats`
+methods so the code path stays identical.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from src.normalize.normalizer import classify_color
+from src.normalize.normalizer import classify_color, known_abbreviations
 from src.utils.logging import logger
 
 if TYPE_CHECKING:
@@ -26,6 +41,94 @@ from src.aggregator.models import (
     _classify_temperature,
 )
 
+# FTS confidence — when a row comes from FTS we trust ts_rank_cd if it is
+# present, otherwise fall back to these calibrated floors so the cascade
+# stays comparable to the original.
+_FTS_BASELINE = 0.72
+_FTS_FLOOR = 0.55
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _calibrated_fts_score(stat: dict, fallback: float) -> float:
+    """Convert ts_rank_cd into our [0,1] confidence band.
+
+    The DB's ts_rank_cd is bounded by [0, 1] but heavily skewed toward zero;
+    we use a logistic squash that gives 0.72 at rank ≈ 0.05 (typical hit)
+    and approaches 1.0 only for very rare-token matches. Falls back to a
+    calibrated baseline when the engine didn't expose the rank.
+    """
+    raw = stat.get("fts_score")
+    if raw is None:
+        return fallback
+    try:
+        rank = float(raw)
+    except (TypeError, ValueError):
+        return fallback
+    if rank <= 0:
+        return fallback
+    # Logistic squash centred on 0.05 (a typical ts_rank_cd "good" value)
+    import math
+
+    squashed = 1.0 / (1.0 + math.exp(-(rank - 0.05) * 30.0))
+    return max(_FTS_FLOOR, min(0.95, squashed))
+
+
+def _parse_equivalencia(equivalencia: str | None) -> tuple[str, str | None] | None:
+    """Return (tema, subtema_or_None) when equivalencia is a clean pointer."""
+    if not equivalencia:
+        return None
+    text = str(equivalencia).strip()
+    if not text or text.lower() in ("nan", "none"):
+        return None
+    if "|" in text:
+        parts = [p.strip() for p in text.split("|", 1)]
+        tema = parts[0]
+        subtema = parts[1] if len(parts) > 1 and parts[1] else None
+        return tema, subtema
+    return text, None
+
+
+def _semantic_variants(
+    *parts: str | None, anchor: str | None = None
+) -> list[str]:
+    """Build a small, focused set of semantic queries.
+
+    Drops the old word-prefix slicing (`words[i:]`) which produced
+    near-noise queries like a single trailing word. Instead we keep:
+      - the full anchored query (anchor + parts)
+      - parts individually
+      - dedup, strip empties
+    Order matters: earlier entries are tried first and the cascade can
+    short-circuit on a strong hit.
+    """
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def _add(text: str | None) -> None:
+        if not text:
+            return
+        cleaned = " ".join(text.split())
+        if not cleaned or cleaned.lower() in ("nan", "none"):
+            return
+        if cleaned.lower() in seen:
+            return
+        seen.add(cleaned.lower())
+        out.append(cleaned)
+
+    if anchor:
+        full = " ".join(p for p in (anchor, *parts) if p)
+        _add(full)
+    for p in parts:
+        _add(p)
+    if anchor and not parts:
+        _add(anchor)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Step 1 – Resolve TEMA (tema vs tema)
 # ---------------------------------------------------------------------------
@@ -39,81 +142,120 @@ def resolve_tema(
     db: DBClient,
     embedder: BaseEmbedder | None = None,
 ) -> tuple[str | None, MatchInfo]:
-    """Comparison #1 — tema vs tema.
+    """Resolve the canonical tema for an input row.
 
-    Tries exact match, then FTS, then semantic search via embeddings.
-    Returns (resolved_tema, match_info).
+    Order: equivalência → exact → FTS → semantic. Returns
+    `(resolved_tema, MatchInfo)`. When all strategies fail we return
+    `(None, MatchInfo())`.
     """
-    for t in [candidate_tema, norm_tema, tema_raw]:
-        if not t:
-            continue
-        if db.get_theme_stat(t, None) or db.get_subtemas_for_tema(t):
-            logger.debug("[resolve_tema] exact match for tema='%s'", t)
-            info = MatchInfo(MATCH_EXACT, 1.0, _classify_temperature(MATCH_EXACT, 1.0))
-            return t, info
+    # 0. Equivalência first — user-provided pointer to the canonical name.
+    eq = _parse_equivalencia(equivalencia)
+    if eq is not None:
+        eq_tema, eq_subtema = eq
+        # Try exact match on the equivalencia tema itself.
+        if db.get_theme_stat(eq_tema, None) or db.get_subtemas_for_tema(eq_tema):
+            logger.debug("[resolve_tema] equivalência exact: '%s'", eq_tema)
+            return eq_tema, MatchInfo(
+                MATCH_EXACT, 1.0, _classify_temperature(MATCH_EXACT, 1.0)
+            )
+        # FTS on the FULL equivalencia text (carries more user context than
+        # tema alone). find_best_theme_stat handles the pipe split internally,
+        # so passing "Tema | Subtema" gives a stronger query than just the tema.
+        full_eq_text = (
+            f"{eq_tema} | {eq_subtema}" if eq_subtema else eq_tema
+        )
+        stat = db.find_best_theme_stat(full_eq_text)
+        if stat:
+            resolved = stat.get("tema", "")
+            score = _calibrated_fts_score(stat, _FTS_BASELINE + 0.08)
+            logger.debug(
+                "[resolve_tema] equivalência FTS: '%s' (score=%.2f)", resolved, score
+            )
+            return resolved, MatchInfo(
+                MATCH_FTS, score, _classify_temperature(MATCH_FTS, score)
+            )
 
-    # FTS fallback — try tema_raw, norm_tema, and equivalencia as hints
-    # Scores lowered to force LLM validation for all FTS matches
-    for i, q in enumerate([tema_raw, norm_tema, equivalencia]):
+    # 1. Exact match — try each candidate tema text we have, plus any
+    # abbreviations that expand to the normalised tema. Catches the case
+    # where the user typed the full form but the DB only has the abbrev
+    # (e.g. user types "Hipertensão arterial sistêmica", DB has "HAS").
+    exact_candidates: list[str] = []
+    for t in (candidate_tema, norm_tema, tema_raw):
+        if t and t not in exact_candidates:
+            exact_candidates.append(t)
+    for full_form in (norm_tema, tema_raw):
+        for abbr in known_abbreviations(full_form or ""):
+            if abbr not in exact_candidates:
+                exact_candidates.append(abbr)
+
+    for t in exact_candidates:
+        if db.get_theme_stat(t, None) or db.get_subtemas_for_tema(t):
+            logger.debug("[resolve_tema] exact tema='%s'", t)
+            return t, MatchInfo(
+                MATCH_EXACT, 1.0, _classify_temperature(MATCH_EXACT, 1.0)
+            )
+
+    # 2. FTS fallback.
+    fts_inputs = [tema_raw, norm_tema]
+    for i, q in enumerate(fts_inputs):
         if not q:
             continue
         stat = db.find_best_theme_stat(q)
         if stat:
             resolved = stat.get("tema", "")
-            fts_score = 0.70 - (i * 0.10)
+            fallback = _FTS_BASELINE - (i * 0.05)
+            score = _calibrated_fts_score(stat, fallback)
             logger.debug(
-                "[resolve_tema] FTS match for tema='%s' (query='%s' score=%.2f)",
+                "[resolve_tema] FTS: '%s' (query='%s' score=%.2f)",
                 resolved,
                 q[:50],
-                fts_score,
-            )
-            info = MatchInfo(
-                MATCH_FTS, fts_score, _classify_temperature(MATCH_FTS, fts_score)
-            )
-            return resolved, info
-
-    # Semantic fallback — use embeddings on theme_stats
-    if embedder:
-        search_text = equivalencia or norm_tema or tema_raw
-        resolved, score = _semantic_resolve_tema(search_text, db, embedder)
-        if resolved:
-            logger.debug(
-                "[resolve_tema] semantic match tema='%s' (query='%s' score=%.3f)",
-                resolved,
-                search_text[:50],
                 score,
             )
-            info = MatchInfo(
+            return resolved, MatchInfo(
+                MATCH_FTS, score, _classify_temperature(MATCH_FTS, score)
+            )
+
+    # 3. Semantic fallback.
+    if embedder:
+        resolved, score = _semantic_resolve_tema(
+            tema_raw, norm_tema, equivalencia, db, embedder
+        )
+        if resolved:
+            logger.debug(
+                "[resolve_tema] semantic: '%s' (score=%.3f)", resolved, score
+            )
+            return resolved, MatchInfo(
                 MATCH_SEMANTIC, score, _classify_temperature(MATCH_SEMANTIC, score)
             )
-            return resolved, info
 
-    logger.debug("[resolve_tema] no match found for tema_raw='%s'", tema_raw[:50])
+    logger.debug("[resolve_tema] no match for tema_raw='%s'", tema_raw[:50])
     return None, MatchInfo()
 
 
 def _semantic_resolve_tema(
-    query: str,
+    tema_raw: str,
+    norm_tema: str,
+    equivalencia: str | None,
     db: DBClient,
     embedder: BaseEmbedder,
     threshold: float = 0.55,
 ) -> tuple[str | None, float]:
-    """Use embedding similarity on theme_stats to find the best match.
+    """Semantic search using a small focused query set.
 
-    Batch-embeds the query + word chunks in a single call for speed.
-    Uses top_k=7 to get more candidates for better precision.
+    Variants tried, in order:
+      - normalised tema (most likely to match the DB vocabulary)
+      - equivalencia (user's pointer; carries domain info)
+      - raw tema (last resort, preserves user spelling)
+    The pre-warmed embedder cache makes embed_batch effectively free.
     """
-    words = [w.strip() for w in query.split() if len(w.strip()) > 3]
-    queries = [query]
-    for i in range(len(words)):
-        chunk = " ".join(words[i:])
-        if chunk != query:
-            queries.append(chunk)
+    eq = _parse_equivalencia(equivalencia)
+    eq_text = " ".join(filter(None, [eq[0], eq[1]])) if eq else None
+    queries = _semantic_variants(norm_tema, eq_text, tema_raw)
+    if not queries:
+        return None, 0.0
 
-    # Batch embed all queries at once (single model call)
     embeddings = embedder.embed_batch(queries)
-
-    best_tema = None
+    best_tema: str | None = None
     best_score = 0.0
 
     for q, emb in zip(queries, embeddings):
@@ -141,15 +283,13 @@ def _semantic_resolve_tema(
 
 
 def find_stat_tema_only(resolved_tema: str, db: DBClient) -> tuple[dict | None, int]:
-    """For tema-only input: find the tema-level stat.
+    """Return (stat, num_questions) for the tema-level row (subtema IS NULL).
 
-    No cross-level: only returns tema-level rows (subtema IS NULL).
-    Does NOT aggregate subtema rows into a synthetic tema stat.
+    No cross-level fallback: tema-level input only matches tema-level rows.
     """
     stat = db.get_theme_stat(resolved_tema, None)
     if stat:
         return stat, stat["num_questions"]
-
     return None, 0
 
 
@@ -165,87 +305,77 @@ def find_stat_with_subtema(
     candidate_subtema: str | None,
     db: DBClient,
     embedder: BaseEmbedder | None = None,
+    equivalencia: str | None = None,
 ) -> tuple[dict | None, MatchInfo]:
-    """Comparison #2 — subtema vs subtema (under the already-resolved tema).
+    """Match subtema under an already-resolved tema."""
+    # 0. Equivalência with a subtema chunk → direct exact lookup.
+    eq = _parse_equivalencia(equivalencia)
+    if eq is not None and eq[1]:
+        stat = db.get_theme_stat(resolved_tema, eq[1])
+        if stat:
+            return stat, MatchInfo(
+                MATCH_EXACT, 1.0, _classify_temperature(MATCH_EXACT, 1.0)
+            )
 
-    No cross-level: scores are based purely on the subtema match quality,
-    independent of how the tema was resolved.
-    """
-    # Exact subtema matches
+    # 1. Exact match.
     for sub in [candidate_subtema, norm_subtema, subtema_raw]:
         if not sub:
             continue
         stat = db.get_theme_stat(resolved_tema, sub)
         if stat:
-            info = MatchInfo(
+            return stat, MatchInfo(
                 MATCH_EXACT, 1.0, _classify_temperature(MATCH_EXACT, 1.0)
             )
-            return stat, info
 
-    # FTS — only accept results whose tema matches the resolved tema
-    for i, sub in enumerate([subtema_raw, norm_subtema]):
+    # 2. FTS — restricted to results that share the resolved tema.
+    fts_inputs = [subtema_raw, norm_subtema]
+    for i, sub in enumerate(fts_inputs):
         if not sub:
             continue
         stat = db.find_best_theme_stat(f"{resolved_tema} | {sub}")
         if stat and stat.get("tema", "").lower() == resolved_tema.lower():
-            fts_sub_score = 0.70 - (i * 0.10)
-            info = MatchInfo(MATCH_FTS, fts_sub_score, _classify_temperature(MATCH_FTS, fts_sub_score))
-            return stat, info
-
-    # Semantic fallback — capped at 3 query variants to avoid DB query explosion.
-    # Full query + subtema alone + one focused variant (normalized form or longest keyword).
-    # Batch-embedded in one call; DB queries run only until a good score is found.
-    if embedder and subtema_raw:
-        semantic_queries = [
-            f"{resolved_tema} {subtema_raw}",
-            subtema_raw,
-        ]
-        if norm_subtema and norm_subtema != subtema_raw:
-            semantic_queries.append(norm_subtema)
-        else:
-            # Use the longest keyword as a targeted fallback (one word, not all words)
-            words = sorted(
-                [w for w in subtema_raw.split() if len(w) > 3], key=len, reverse=True
+            fallback = _FTS_BASELINE - (i * 0.05)
+            score = _calibrated_fts_score(stat, fallback)
+            return stat, MatchInfo(
+                MATCH_FTS, score, _classify_temperature(MATCH_FTS, score)
             )
-            if words:
-                semantic_queries.append(f"{resolved_tema} {words[0]}")
 
-        best_result = None
+    # 3. Semantic — anchor on resolved_tema, vary the subtema-side text.
+    if embedder and subtema_raw:
+        norm_sub_clean = norm_subtema if norm_subtema != subtema_raw else None
+        queries = _semantic_variants(
+            subtema_raw, norm_sub_clean, anchor=resolved_tema
+        )
+        if not queries:
+            return None, MatchInfo()
+
+        embeddings = embedder.embed_batch(queries)
+        best_result: dict | None = None
         best_score = 0.0
-
-        # Batch embed all queries at once (single model call)
-        embeddings = embedder.embed_batch(semantic_queries)
-
-        for query, embedding in zip(semantic_queries, embeddings):
+        for q, emb in zip(queries, embeddings):
             results = db.semantic_search_theme_stats(
-                query_embedding=embedding,
-                query_text=query,
+                query_embedding=emb,
+                query_text=q,
                 top_k=5,
             )
             for r in results:
-                if r.get("tema", "").lower() == resolved_tema.lower() and r.get(
-                    "subtema"
+                if (
+                    r.get("tema", "").lower() == resolved_tema.lower()
+                    and r.get("subtema")
                 ):
                     score = r.get("hybrid_score", 0) or 0
                     if score > best_score and score >= 0.55:
                         best_result = r
                         best_score = score
-            # Early exit: already found a strong match — skip remaining queries
             if best_score >= MIN_ACCEPTABLE_SCORE:
                 break
 
         if best_result:
-            logger.debug(
-                "[find_stat_with_subtema] semantic match subtema='%s' score=%.3f",
-                best_result["subtema"],
-                best_score,
-            )
-            info = MatchInfo(
+            return best_result, MatchInfo(
                 MATCH_SEMANTIC,
                 best_score,
                 _classify_temperature(MATCH_SEMANTIC, best_score),
             )
-            return best_result, info
 
     return None, MatchInfo()
 
@@ -261,55 +391,69 @@ def retry_low_score(
     embedder: BaseEmbedder,
     db: DBClient,
 ) -> ReconciledRow | None:
-    """Aggressive retry — tries multiple search strategies to find the best match.
+    """Aggressive retry for rows whose initial score is below threshold.
 
-    Strategy 1: Original query variants (equivalencia, tema+subtema, tema+keywords)
-    Strategy 2: FTS search with each variant
-    Strategy 3: Broader semantic search with higher top_k
-    Strategy 4: Individual word-level searches for rare terms
+    Tries (in order):
+      - exact match on equivalência (free upgrade when user pointed correctly)
+      - FTS variants
+      - broader semantic search with top_k=7
+    Returns a new ReconciledRow only when the score strictly improved.
     """
     tema_raw = str(row.get("tema", "")).strip()
     subtema_raw = row.get("subtema")
     equivalencia = row.get("equivalencia")
     has_subtema = subtema_raw and str(subtema_raw).strip().lower() != "nan"
 
-    # Build comprehensive variant list
-    variants = []
-    if equivalencia and str(equivalencia).strip().lower() not in ("nan", "none", ""):
-        eq = str(equivalencia).strip()
-        variants.append(eq)
-        # If equivalencia has pipe, also try the parts
-        if "|" in eq:
-            parts = [p.strip() for p in eq.split("|")]
-            variants.extend(parts)
+    # --- Strategy 0: equivalência exact lookup (free hit) ---
+    eq = _parse_equivalencia(equivalencia)
+    if eq is not None:
+        eq_tema, eq_sub = eq
+        if eq_sub and has_subtema:
+            stat = db.get_theme_stat(eq_tema, eq_sub)
+            if stat:
+                return _build_reconciled_row(
+                    tema_raw, subtema_raw, equivalencia, has_subtema,
+                    stat, MATCH_EXACT, 1.0, db,
+                    note=f"Retry via equivalência exata: {eq_tema} | {eq_sub}",
+                )
+        elif not has_subtema:
+            stat = db.get_theme_stat(eq_tema, None)
+            if stat:
+                return _build_reconciled_row(
+                    tema_raw, subtema_raw, equivalencia, has_subtema,
+                    stat, MATCH_EXACT, 1.0, db,
+                    note=f"Retry via equivalência exata: {eq_tema}",
+                )
+
+    # --- Build variant list for FTS + semantic ---
+    variants: list[str] = []
+    if eq is not None:
+        eq_text = " | ".join(filter(None, eq))
+        variants.append(eq_text)
+        if eq[1]:
+            variants.append(eq[1])
+        variants.append(eq[0])
 
     if has_subtema:
         sub = str(subtema_raw).strip()
         variants.append(f"{tema_raw} {sub}")
-        variants.append(sub)  # subtema alone
-        for word in sub.split():
-            if len(word) > 3:
-                variants.append(f"{tema_raw} {word}")
-    else:
-        # Tema-only: try individual meaningful words
-        for word in tema_raw.split():
-            if len(word) > 4:
-                variants.append(word)
-
-    # Also try the raw tema alone
-    if tema_raw not in variants:
+        variants.append(sub)
+    if tema_raw and tema_raw not in variants:
         variants.append(tema_raw)
 
+    # Dedup preserving order
+    seen: set[str] = set()
+    variants = [v for v in variants if v and not (v.lower() in seen or seen.add(v.lower()))]
     if not variants:
         return None
 
-    # --- Strategy 1+3: Semantic search with all variants (top_k=7 for broader results) ---
+    # --- Strategy 1: Semantic search ---
     embeddings = embedder.embed_batch(variants)
 
-    best_tema = None
-    best_subtema = None
+    best_tema: str | None = None
+    best_subtema: str | None = None
     best_score = original.match_score
-    best_query = None
+    best_query: str | None = None
 
     for query, emb in zip(variants, embeddings):
         results = db.semantic_search_theme_stats(
@@ -319,10 +463,8 @@ def retry_low_score(
         )
         for r in results:
             score = r.get("hybrid_score", 0) or 0
-            # No cross-level: if input has subtema, only accept subtema-level results
             if has_subtema and not r.get("subtema"):
                 continue
-            # No cross-level: if input is tema-only, only accept tema-level results
             if not has_subtema and r.get("subtema"):
                 continue
             if score > best_score:
@@ -333,29 +475,29 @@ def retry_low_score(
         if best_score >= MIN_ACCEPTABLE_SCORE:
             break
 
-    # --- Strategy 2: FTS search with each variant ---
+    # --- Strategy 2: FTS ---
     if best_score < MIN_ACCEPTABLE_SCORE:
         for v in variants:
             stat = db.find_best_theme_stat(v)
-            if stat:
-                # No cross-level: enforce level match
-                if has_subtema and not stat.get("subtema"):
-                    continue
-                if not has_subtema and stat.get("subtema"):
-                    continue
-                fts_score = 0.65
-                if fts_score > best_score:
-                    best_score = fts_score
-                    best_tema = stat["tema"]
-                    best_subtema = stat.get("subtema")
-                    best_query = f"FTS: {v}"
-                if best_score >= MIN_ACCEPTABLE_SCORE:
-                    break
+            if not stat:
+                continue
+            if has_subtema and not stat.get("subtema"):
+                continue
+            if not has_subtema and stat.get("subtema"):
+                continue
+            fts_score = _calibrated_fts_score(stat, 0.65)
+            if fts_score > best_score:
+                best_score = fts_score
+                best_tema = stat["tema"]
+                best_subtema = stat.get("subtema")
+                best_query = f"FTS: {v}"
+            if best_score >= MIN_ACCEPTABLE_SCORE:
+                break
 
     if not best_tema or best_score <= original.match_score:
         return None
 
-    # No cross-level: get stat strictly at the matched level
+    # Find the actual stat at the matched level.
     stat = None
     if has_subtema and best_subtema:
         stat = db.get_theme_stat(best_tema, best_subtema)
@@ -364,26 +506,42 @@ def retry_low_score(
     if not stat:
         return None
 
-    qbi = db.get_questions_by_institution(best_tema, best_subtema)
+    return _build_reconciled_row(
+        tema_raw, subtema_raw, equivalencia, has_subtema,
+        stat, MATCH_SEMANTIC, best_score, db,
+        note=f"Retry via '{(best_query or '')[:50]}'; "
+        f"Fonte: {stat.get('institution', 'N/A')}",
+    )
+
+
+def _build_reconciled_row(
+    tema_raw: str,
+    subtema_raw: str | None,
+    equivalencia: str | None,
+    has_subtema: bool,
+    stat: dict,
+    method: str,
+    score: float,
+    db: DBClient,
+    *,
+    note: str,
+) -> ReconciledRow:
+    """Shared builder so retry strategies stay DRY."""
+    qbi = db.get_questions_by_institution(stat["tema"], stat.get("subtema"))
     total_q = sum(qbi.values()) if qbi else 0
     _, cor_hex = classify_color(total_q)
-    info = MatchInfo(
-        MATCH_SEMANTIC,
-        best_score,
-        _classify_temperature(MATCH_SEMANTIC, best_score),
-    )
+    info = MatchInfo(method, score, _classify_temperature(method, score))
     input_display = f"{tema_raw} | {subtema_raw}" if has_subtema else tema_raw
 
     return ReconciledRow(
         input_tema=input_display,
         input_equivalencia=equivalencia,
-        normalized_tema=best_tema,
-        normalized_subtema=best_subtema or original.normalized_subtema,
+        normalized_tema=stat["tema"],
+        normalized_subtema=stat.get("subtema"),
         questions_by_institution=qbi,
         match_method=info.method,
         match_score=info.score,
         match_label=info.label,
         cor_hex=cor_hex,
-        notes=f"Retry via '{best_query[:50]}'; "
-        f"Fonte: {stat.get('institution', 'N/A')}",
+        notes=note,
     )

@@ -49,6 +49,14 @@ MATCH_EXACT = "exato"
 MATCH_FTS = "FTS"
 MATCH_SEMANTIC = "semântico"
 MATCH_LLM = "LLM"
+# LLM explicitly rejected the match with high confidence; this is a FINAL
+# verdict, distinct from a generic low-confidence match. Retry skips it.
+MATCH_REJECTED = "rejeitado"
+# Last-resort: nearest semantic neighbour when no strategy produced a strong
+# match. Ensures the user gets actionable institution counts even when the
+# input has no direct equivalent in the DB. Always paired with notes that
+# make the approximation explicit.
+MATCH_FALLBACK = "aproximado"
 MATCH_NONE = "sem match"
 
 # Minimum acceptable score — rows below this get retried with aggressive variants
@@ -91,6 +99,15 @@ def _classify_temperature(method: str, score: float) -> str:
         if score >= 0.70:
             return "🟠 Morno (LLM)"
         return "🟡 Frio (LLM)"
+    if method == MATCH_REJECTED:
+        # The LLM gave a confident "no" — surface that rather than treating
+        # it as a generic cold match, which the temperature labels imply.
+        return "❌ Rejeitado pelo LLM"
+    if method == MATCH_FALLBACK:
+        # Nearest-neighbour fallback. The number after the label tells the
+        # user how rough the approximation is so they can still use the
+        # institution counts at their own discretion.
+        return f"🔵 Aproximado ({score:.0%})"
     return "⚪ Sem match"
 
 

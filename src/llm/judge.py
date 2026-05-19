@@ -16,6 +16,7 @@ Design principles:
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -262,8 +263,9 @@ class LLMJudge:
         api_key: str,
         model: str = "gpt-5-mini-2025-08-07",
         base_url: str | None = None,
-        max_batch_size: int = 5,
+        max_batch_size: int = 10,
         temperature: float = 0.0,
+        max_parallel_batches: int = 4,
     ):
         from openai import OpenAI
 
@@ -274,12 +276,14 @@ class LLMJudge:
         self._model = model
         self._max_batch_size = max_batch_size
         self._temperature = temperature
+        self._max_parallel_batches = max(1, max_parallel_batches)
         self._supports_temperature = model not in self._NO_TEMPERATURE_MODELS
         self._supports_json_response_format = model not in self._NO_JSON_RESPONSE_FORMAT_MODELS
         logger.info(
-            "[LLMJudge] initialized: model=%s batch_size=%d temperature=%s json_format=%s",
+            "[LLMJudge] initialized: model=%s batch_size=%d parallel=%d temperature=%s json_format=%s",
             model,
             max_batch_size,
+            self._max_parallel_batches,
             f"{temperature}" if self._supports_temperature else "default (not sent)",
             "json_object" if self._supports_json_response_format else "prompt-only",
         )
@@ -289,26 +293,53 @@ class LLMJudge:
         items: list[dict[str, Any]],
         db_candidates: list[list[dict[str, Any]]],
     ) -> list[LLMVerdict]:
-        """Judge multiple items in batches. Returns one verdict per item.
+        """Judge multiple items in parallel batches. Returns one verdict per item.
 
-        Args:
-            items: list of dicts with keys:
-                input_tema, input_subtema, current_match, current_score
-            db_candidates: for each item, a list of candidate dicts from DB
-                with keys: tema, subtema, num_questions
+        Splits the work into chunks of `max_batch_size` and runs up to
+        `max_parallel_batches` chunks concurrently. The OpenAI Python SDK is
+        thread-safe, so this is a free speedup when the API has slack.
         """
-        all_verdicts: list[LLMVerdict] = []
+        if not items:
+            return []
 
+        chunks: list[tuple[int, list[dict[str, Any]], list[list[dict[str, Any]]]]] = []
         for batch_start in range(0, len(items), self._max_batch_size):
-            batch_items = items[batch_start : batch_start + self._max_batch_size]
-            batch_cands = db_candidates[
-                batch_start : batch_start + self._max_batch_size
-            ]
+            chunks.append(
+                (
+                    batch_start,
+                    items[batch_start : batch_start + self._max_batch_size],
+                    db_candidates[batch_start : batch_start + self._max_batch_size],
+                )
+            )
 
-            verdicts = self._judge_single_batch(batch_items, batch_cands)
-            all_verdicts.extend(verdicts)
+        # Always allocate one verdict slot per input item.
+        results: list[LLMVerdict | None] = [None] * len(items)
 
-        return all_verdicts
+        with ThreadPoolExecutor(
+            max_workers=min(self._max_parallel_batches, len(chunks))
+        ) as pool:
+            futures = {
+                pool.submit(self._judge_single_batch, batch_items, batch_cands): start
+                for start, batch_items, batch_cands in chunks
+            }
+            for future in futures:
+                start = futures[future]
+                verdicts = future.result()
+                for offset, verdict in enumerate(verdicts):
+                    results[start + offset] = verdict
+
+        # Backfill any None (shouldn't happen unless the API raised) with neutral verdicts.
+        return [
+            v
+            if v is not None
+            else LLMVerdict(
+                is_equivalent=True,
+                confidence=0.0,
+                suggested_match=None,
+                reasoning="missing result",
+            )
+            for v in results
+        ]
 
     def _judge_single_batch(
         self,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -44,7 +45,6 @@ class Settings:
         default_factory=lambda: int(os.getenv("RETRIEVER_TOP_K", "10"))
     )
 
-    # LLM Judge (optional — improves low-confidence matches)
     llm_judge_enabled: bool = field(
         default_factory=lambda: os.getenv("LLM_JUDGE_ENABLED", "false").lower()
         == "true"
@@ -63,6 +63,13 @@ class Settings:
     api_host: str = field(default_factory=lambda: os.getenv("API_HOST", "0.0.0.0"))
     api_port: int = field(default_factory=lambda: int(os.getenv("API_PORT", "8000")))
 
+    max_upload_mb: int = field(
+        default_factory=lambda: int(os.getenv("MAX_UPLOAD_MB", "20"))
+    )
+    reconcile_workers: int = field(
+        default_factory=lambda: int(os.getenv("RECONCILE_WORKERS", "0"))
+    )
+
     @property
     def use_supabase(self) -> bool:
         return bool(self.supabase_url and self.supabase_key)
@@ -71,6 +78,34 @@ class Settings:
     def sql_dir(self) -> Path:
         return Path(__file__).parent.parent / "sql"
 
+    @property
+    def project_root(self) -> Path:
+        return Path(__file__).parent.parent
 
+    @property
+    def output_dir(self) -> Path:
+        return self.project_root / "tables"
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return self.max_upload_mb * 1024 * 1024
+
+    @property
+    def embedding_signature(self) -> str:
+        """Stable identifier for the active embedding model.
+
+        Changing the provider/model/dim invalidates stored embeddings — used
+        to auto-detect when a re-embed is required.
+        """
+        return f"{self.embeddings_provider}:{self.embedding_model}:{self.embedding_dim}"
+
+
+@lru_cache(maxsize=1)
 def get_settings() -> Settings:
     return Settings()
+
+
+def reload_settings() -> Settings:
+    """Clear the cache and re-read env vars. Useful for tests."""
+    get_settings.cache_clear()
+    return get_settings()

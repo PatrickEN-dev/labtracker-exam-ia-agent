@@ -24,6 +24,7 @@ from src.aggregator.models import (  # noqa: F401
     MATCH_FTS,
     MATCH_LLM,
     MATCH_NONE,
+    MATCH_REJECTED,
     MATCH_SEMANTIC,
     MIN_ACCEPTABLE_SCORE,
     MatchInfo,
@@ -118,6 +119,7 @@ def reconcile_row(
                 candidate_subtema,
                 db,
                 embedder,
+                equivalencia=equivalencia,
             )
             if stat:
                 match_info = sub_match
@@ -150,6 +152,14 @@ def reconcile_row(
             subtema_names = [s["subtema"] for s in subtemas if s.get("subtema")]
             if subtema_names:
                 notes_parts.append(f"Subtemas: {' | '.join(subtema_names)}")
+
+        # Score breakdown — shows how the cascade scored each stage so the
+        # user can tell "tema confident, subtema fuzzy" from "both fuzzy".
+        if has_subtema and tema_match.method != MATCH_NONE:
+            notes_parts.append(
+                f"Match: tema={tema_match.score:.0%} ({tema_match.method}), "
+                f"subtema={match_info.score:.0%} ({match_info.method})"
+            )
 
         notes_parts.append(
             f"Fonte: {stat.get('institution', 'N/A')} "
@@ -235,11 +245,22 @@ def reconcile_all(
 ) -> list[ReconciledRow]:
     """Reconcile every input row 1:1. No dedup — every input line produces one output line.
 
-    Rows are processed concurrently via ThreadPoolExecutor. Each worker shares
-    the same DB connection (protected by DBClient._lock) and embedder cache,
-    so embedding API calls — the main bottleneck — run in true parallel while
-    DB round-trips are serialised automatically.
+    When `llm_judge` is provided the call is routed to the **precision
+    pipeline** (`precision_reconcile_all`) which fans out across many
+    strategies, ranks candidates on multiple signals, asks the LLM to
+    verify every uncertain row, and falls back to the nearest semantic
+    neighbour rather than emitting an empty match. That mode is opt-in
+    via `use_llm=true` on the API.
+
+    Without an LLM we keep the fast cascade: parallel `reconcile_row`
+    workers + low-score retry. This path can still produce ``MATCH_NONE``
+    rows and is meant for quick previews.
     """
+    if llm_judge is not None:
+        from src.aggregator.precision import precision_reconcile_all
+
+        return precision_reconcile_all(input_rows, embedder, db, llm_judge)
+
     n = len(input_rows)
     logger.info("[reconcile_all] starting reconciliation of %d input rows (workers=%d)", n, _MAX_WORKERS)
 
@@ -269,9 +290,15 @@ def reconcile_all(
                 )
                 raise
 
-    # Retry rows with low scores — also parallelised
+    # Retry rows with low scores — also parallelised.
+    # Skip rows that were explicitly rejected by the LLM Judge: that is a
+    # final verdict, not a "we couldn't find anything" outcome.
     retry_candidates = [
-        i for i, r in enumerate(results) if r is not None and r.match_score < MIN_ACCEPTABLE_SCORE
+        i
+        for i, r in enumerate(results)
+        if r is not None
+        and r.match_score < MIN_ACCEPTABLE_SCORE
+        and r.match_method != MATCH_REJECTED
     ]
     if retry_candidates:
         with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as executor:

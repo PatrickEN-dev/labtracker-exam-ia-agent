@@ -21,9 +21,13 @@ if TYPE_CHECKING:
 from src.aggregator.models import (
     MATCH_LLM,
     MATCH_NONE,
+    MATCH_REJECTED,
     ReconciledRow,
     _classify_temperature,
 )
+
+
+_MAX_LLM_CANDIDATES = 8
 
 
 def _search_alternative_candidates(
@@ -34,77 +38,106 @@ def _search_alternative_candidates(
     embedder: BaseEmbedder,
     db: DBClient,
 ) -> list[dict]:
-    """Search the DB for alternative candidates using the original input text.
+    """Collect a focused set of candidates for the LLM to choose from.
 
-    Does semantic search + FTS using the user's INPUT (not the current match),
-    so the LLM sees candidates the hybrid search may have missed.
-    Returns deduplicated list of candidate stats, prioritizing specific matches.
+    Sends fewer, higher-signal candidates than before (cap = 8). The previous
+    pipeline enumerated up to 15 with heavy overlap between strategies, which
+    diluted the LLM's attention and made small-batch judging fuzzy.
+
+    Single semantic pass with batched embeddings + one FTS hit + one round
+    of subtema enumeration. Scoring is preserved internally via num_questions
+    so the LLM still sees the most-asked-about candidates first.
     """
+    has_subtema = bool(input_subtema and input_subtema.strip())
     seen_keys: set[tuple[str, str | None]] = set()
     candidates: list[dict] = []
 
-    def _add(stat: dict) -> None:
+    def _add(stat: dict, *, score_boost: float = 0.0) -> None:
         key = (stat["tema"].lower(), (stat.get("subtema") or "").lower() or None)
-        if key not in seen_keys:
-            seen_keys.add(key)
-            candidates.append(stat)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        # Inject ordering hint so we can sort by (boost, num_questions)
+        stat = dict(stat)
+        stat["_llm_boost"] = score_boost + (stat.get("hybrid_score") or 0.0)
+        candidates.append(stat)
 
-    # Strategy 1: Semantic search using the original input text + equivalencia
-    search_queries = [input_tema]
-    if input_subtema:
-        search_queries.append(f"{input_tema} {input_subtema}")
-        search_queries.append(input_subtema)
-    if equivalencia and equivalencia.lower() not in (input_tema.lower(), input_subtema.lower() if input_subtema else ""):
-        search_queries.append(equivalencia)
+    # --- Strategy 1: semantic search using the input + equivalencia ---
+    search_queries: list[str] = []
 
-    embeddings = embedder.embed_batch(search_queries)
-    for q, emb in zip(search_queries, embeddings):
-        results = db.semantic_search_theme_stats(
-            query_embedding=emb,
-            query_text=q,
-            top_k=7,
-        )
-        for r in results:
-            _add(r)
+    def _push(text: str | None) -> None:
+        if not text:
+            return
+        cleaned = " ".join(text.split())
+        if not cleaned or cleaned.lower() in ("nan", "none"):
+            return
+        if cleaned not in search_queries:
+            search_queries.append(cleaned)
 
-    # Strategy 2: FTS search using the input text + equivalencia
-    for q in [input_tema, input_subtema, equivalencia]:
-        if not q:
-            continue
-        stat = db.find_best_theme_stat(q)
+    if has_subtema:
+        _push(f"{input_tema} {input_subtema}")
+    _push(input_tema)
+    _push(input_subtema)
+    _push(equivalencia)
+
+    if search_queries:
+        embeddings = embedder.embed_batch(search_queries)
+        for i, (q, emb) in enumerate(zip(search_queries, embeddings)):
+            results = db.semantic_search_theme_stats(
+                query_embedding=emb, query_text=q, top_k=6
+            )
+            # Earlier queries are more relevant — give them a small boost.
+            boost = 0.1 if i == 0 else 0.0
+            for r in results:
+                _add(r, score_boost=boost)
+
+    # --- Strategy 2: one FTS pass using the strongest signal ---
+    fts_query = (
+        f"{input_tema} {input_subtema}".strip()
+        if has_subtema
+        else input_tema
+    )
+    if fts_query:
+        stat = db.find_best_theme_stat(fts_query)
         if stat:
-            _add(stat)
+            _add(stat, score_boost=0.05)
+    if equivalencia and equivalencia.strip().lower() not in (
+        input_tema.lower(),
+        (input_subtema or "").lower(),
+    ):
+        stat = db.find_best_theme_stat(equivalencia)
+        if stat:
+            _add(stat, score_boost=0.05)
 
-    # Strategy 3: Search subtemas for the top 4 candidate temas.
-    # Fetch up to 8 subtemas so the LLM sees more specific options
-    # beyond generic "Aspectos Gerais" entries.
-    for c in list(candidates)[:4]:
-        subtemas = db.get_subtemas_for_tema(c["tema"])
-        for s in subtemas[:8]:
-            _add(s)
+    # --- Strategy 3: enumerate subtemas under the top tema only (not 4 + extra) ---
+    # The original code fetched up to 16 extra rows via two subtema lookups; in
+    # practice the LLM only needs a handful of sibling subtemas to triangulate.
+    if has_subtema and candidates:
+        top_tema = candidates[0]["tema"]
+        for s in db.get_subtemas_for_tema(top_tema)[:5]:
+            _add(s, score_boost=0.02)
+    if has_subtema and current_match_tema and current_match_tema.lower() != (
+        candidates[0]["tema"].lower() if candidates else ""
+    ):
+        for s in db.get_subtemas_for_tema(current_match_tema)[:3]:
+            _add(s, score_boost=0.02)
 
-    # Strategy 4: If current match tema differs from input, search around it too
-    if current_match_tema and current_match_tema.lower() != input_tema.lower():
-        subtemas = db.get_subtemas_for_tema(current_match_tema)
-        for s in subtemas[:8]:
-            _add(s)
-
-    # No cross-level: filter candidates to match the input level.
-    # If input has subtema, only show subtema-level candidates.
-    # If input is tema-only, only show tema-level candidates.
-    has_subtema = bool(input_subtema and input_subtema.strip())
+    # --- Level filter (no cross-level matching) ---
     if has_subtema:
         candidates = [c for c in candidates if c.get("subtema")]
     else:
         candidates = [c for c in candidates if not c.get("subtema")]
 
-    # Sort by num_questions descending
+    # Rank by (boost, num_questions) — both already in the dict.
     candidates.sort(
-        key=lambda c: c.get("num_questions", 0),
+        key=lambda c: (c.get("_llm_boost", 0.0), c.get("num_questions", 0)),
         reverse=True,
     )
+    # Strip the helper field before returning.
+    for c in candidates:
+        c.pop("_llm_boost", None)
 
-    return candidates[:15]
+    return candidates[:_MAX_LLM_CANDIDATES]
 
 
 def apply_llm_judge(
@@ -127,8 +160,11 @@ def apply_llm_judge(
     candidates_list = []
 
     for i, r in enumerate(results):
-        # Skip only rows that already have a good match (above threshold)
-        # MATCH_NONE rows should also be reviewed so the LLM can try to find something
+        # Skip rows that already have a good match (above threshold).
+        # MATCH_NONE rows still get reviewed (LLM might find something).
+        # MATCH_REJECTED rows are final — the LLM already said no.
+        if r.match_method == MATCH_REJECTED:
+            continue
         if r.match_score >= threshold and r.match_method != MATCH_NONE:
             continue
         review_indices.append(i)
@@ -306,28 +342,27 @@ def apply_llm_judge(
 
         elif not verdict.is_equivalent and not verdict.suggested_match:
             # LLM explicitly rejected the current match and has no alternative.
-            # Downgrade the score to signal this is a bad match.
-            if r.match_score > 0.3:
-                downgraded_score = min(r.match_score, 0.30)
-                results[idx] = ReconciledRow(
-                    input_tema=r.input_tema,
-                    input_equivalencia=r.input_equivalencia,
-                    normalized_tema=r.normalized_tema,
-                    normalized_subtema=r.normalized_subtema,
-                    questions_by_institution=r.questions_by_institution,
-                    match_method=MATCH_LLM,
-                    match_score=downgraded_score,
-                    match_label=_classify_temperature(MATCH_LLM, downgraded_score),
-                    cor_hex=r.cor_hex,
-                    notes=f"{r.notes}; LLM rejeitou match (conf={verdict.confidence:.0%}): {verdict.reasoning}",
-                )
-                logger.info(
-                    "[LLM Judge] REJECTED match for %r: %s → score downgraded %.0f%% → %.0f%%",
-                    r.input_tema,
-                    verdict.reasoning[:80],
-                    r.match_score * 100,
-                    downgraded_score * 100,
-                )
+            # Mark it as REJECTED — distinct from a generic low-score match so
+            # the user can spot final decisions vs uncertain ones, and so the
+            # retry pass leaves it alone.
+            rejection_score = min(r.match_score, 0.30)
+            results[idx] = ReconciledRow(
+                input_tema=r.input_tema,
+                input_equivalencia=r.input_equivalencia,
+                normalized_tema=r.normalized_tema,
+                normalized_subtema=r.normalized_subtema,
+                questions_by_institution=r.questions_by_institution,
+                match_method=MATCH_REJECTED,
+                match_score=rejection_score,
+                match_label=_classify_temperature(MATCH_REJECTED, rejection_score),
+                cor_hex=r.cor_hex,
+                notes=f"{r.notes}; LLM rejeitou (conf={verdict.confidence:.0%}): {verdict.reasoning}",
+            )
+            logger.info(
+                "[LLM Judge] REJECTED match for %r: %s",
+                r.input_tema,
+                verdict.reasoning[:80],
+            )
 
     logger.info("[LLM Judge] improved %d / %d reviewed rows", improved, len(items))
     return results

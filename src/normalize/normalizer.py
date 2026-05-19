@@ -585,3 +585,28 @@ def normalize_tema_subtema(
 def classify_color(num_questions: int) -> tuple[str, str]:
     """Convenience function for backward compatibility."""
     return _normalizer.classify_color(num_questions)
+
+
+# Reverse map: lowercase full form → original abbreviation key.
+# Built once at import. Used by the matcher to also try the abbreviation
+# when the user typed the full form (e.g. user wrote "Hipertensão arterial
+# sistêmica", DB stores "HAS" verbatim).
+_REVERSE_ABBREVIATIONS: dict[str, list[str]] = {}
+for _abbr, _full in MEDICAL_ABBREVIATIONS.items():
+    _key = _full.lower().strip()
+    # Skip identity entries (key == value, e.g. "asma": "asma")
+    if _key == _abbr.lower().strip():
+        continue
+    _REVERSE_ABBREVIATIONS.setdefault(_key, []).append(_abbr)
+
+
+def known_abbreviations(text: str) -> list[str]:
+    """Return abbreviations that expand to `text`, or [] when unknown.
+
+    Use case: input is the full medical term but the DB stores only the
+    abbreviation, or vice versa. The matcher cascade can then try the
+    abbreviation as an additional candidate without rebuilding the dict.
+    """
+    if not text:
+        return []
+    return list(_REVERSE_ABBREVIATIONS.get(text.strip().lower(), []))
